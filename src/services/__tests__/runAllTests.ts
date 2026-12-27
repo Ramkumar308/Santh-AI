@@ -2,18 +2,34 @@
  * SanthAI Mandi Lab — Automated Test & Scenario Verification Suite
  *
  * Usage:
- *   npm test                         # Full output across all 9 suites
+ *   npm test                         # Full output across all 10 suites
  *   npm run test:fast                # Compact suite table + failures only
  *   npm run test:json                # Structured JSON output for CI
  *   npm test -- --suite=fuzz         # Run a single suite by substring
  *   npm test -- --filter=tamil       # Run matching test names only
  */
 
+import crypto from 'crypto';
 import { PricingEngine } from '../pricing';
 import { ForecastEngine } from '../forecast';
 import { KhataService } from '../khata';
 import { ResQService } from '../resq';
 import { parseSpokenStockEntry } from '../voiceStockParser';
+import {
+  WHATSAPP_MAX_AUDIO_BYTES,
+  WHATSAPP_MAX_AUDIO_DURATION_SEC,
+  WHATSAPP_RATE_LIMIT_PER_HOUR,
+  SenderRateLimiter,
+  WhatsAppConfig,
+  WhatsAppStockLogRecord,
+  WhatsAppStore,
+  WhatsAppWebhookPayload,
+  maskPhone,
+  normalizePhoneLast10,
+  processWhatsAppWebhookPayload,
+  verifyWhatsAppChallenge,
+  verifyWhatsAppSignature
+} from '../whatsappService';
 import {
   MandiPriceRecord,
   DailyStockLog,
@@ -632,6 +648,346 @@ async function main() {
     t.inRange(sesMape, 0, 40, `08:30 PM: SES backtest produces bounded real-world error (MAPE ${sesMape}%)`);
     t.inRange(naiveMape, 0, 50, `08:30 PM: Naive baseline computes comparable reference error (MAPE ${naiveMape}%)`);
     t.eq(evaluatedDays, notebook.length - 3, '08:30 PM: Evaluated all 11 out-of-sample days from 14-day vendor notebook');
+  });
+
+  // --- SUITE 10: WhatsApp Cloud API Webhook (Mocked, Zero-Network) ---
+  await runner.suite('10. WhatsApp Cloud API Webhook (Mocked Security & Flows)', async (t) => {
+    const baseConfig: WhatsAppConfig = {
+      enabled: true,
+      verifyToken: 'test-verify-token',
+      appSecret: 'test-app-secret-12345',
+      accessToken: 'test-access-token',
+      phoneNumberId: '1234567890'
+    };
+    const silentLogger = { warn: () => {}, error: () => {} };
+    const FIXED_NOW = Date.parse('2026-09-15T06:00:00.000Z');
+
+    const createMockStore = (vendorMap: Record<string, string> = { '9840123456': 'uid_vendor_1' }) => {
+      const processedEvents = new Set<string>();
+      const savedLogs: Array<{ uid: string; log: WhatsAppStockLogRecord }> = [];
+      const store: WhatsAppStore = {
+        async hasProcessedEvent(id) {
+          return processedEvents.has(id);
+        },
+        async markEventProcessed(id) {
+          processedEvents.add(id);
+        },
+        async findVendorUidByPhone(last10) {
+          return vendorMap[last10] || null;
+        },
+        async saveStockLog(uid, log) {
+          savedLogs.push({ uid, log });
+        },
+        async getRecentStockLogs() {
+          return [
+            { id: 'h1', date: '2026-09-12', commodity: 'Tomato', receivedKg: 50, soldKg: 42, unsoldKg: 6, wasteKg: 2 },
+            { id: 'h2', date: '2026-09-13', commodity: 'Tomato', receivedKg: 48, soldKg: 44, unsoldKg: 3, wasteKg: 1 }
+          ];
+        }
+      };
+      return { store, processedEvents, savedLogs };
+    };
+
+    const createMockFetch = (opts?: { audioBytes?: number; mediaFileSize?: number }) => {
+      const replies: Array<{ to: string; body: string }> = [];
+      const authHeadersSeen: string[] = [];
+      const audioBytes = opts?.audioBytes ?? 128;
+
+      const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const headers = (init?.headers || {}) as Record<string, string>;
+        if (headers.Authorization) authHeadersSeen.push(headers.Authorization);
+
+        if (url.includes('/messages')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}'));
+          replies.push({ to: parsedBody.to, body: parsedBody.text?.body || '' });
+          return new Response(JSON.stringify({ messages: [{ id: 'wamid.reply.1' }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+
+        if (url.startsWith('https://graph.facebook.com/v21.0/media_')) {
+          return new Response(
+            JSON.stringify({
+              url: 'https://lookaside.fbsbx.com/whatsapp_business/attachments/mock.ogg',
+              mime_type: 'audio/ogg; codecs=opus',
+              file_size: opts?.mediaFileSize ?? audioBytes
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+
+        if (url.startsWith('https://lookaside.fbsbx.com/')) {
+          const buf = Buffer.alloc(audioBytes, 0x4f);
+          return new Response(buf, {
+            status: 200,
+            headers: {
+              'content-type': 'audio/ogg',
+              'content-length': String(audioBytes)
+            }
+          });
+        }
+
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch;
+
+      return { fetchFn, replies, authHeadersSeen };
+    };
+
+    const makePayload = (msg: Record<string, any>): WhatsAppWebhookPayload => ({
+      object: 'whatsapp_business_account',
+      entry: [{ changes: [{ value: { messages: [msg as any] } }] }]
+    });
+
+    // 10.1 GET challenge verification
+    const okChallenge = verifyWhatsAppChallenge('subscribe', 'test-verify-token', '1158201444', 'test-verify-token');
+    t.eq(okChallenge.status, 200, 'GET webhook verification accepts matching subscribe token');
+    t.eq(okChallenge.body, '1158201444', 'GET webhook verification echoes hub.challenge');
+
+    const badChallenge = verifyWhatsAppChallenge('subscribe', 'wrong-token', '1158201444', 'test-verify-token');
+    t.eq(badChallenge.status, 403, 'GET webhook verification rejects mismatched token with 403');
+
+    const missingSecretChallenge = verifyWhatsAppChallenge('subscribe', 'any', '1158201444', '');
+    t.eq(missingSecretChallenge.status, 503, 'GET webhook verification returns 503 when verify token unset');
+
+    // 10.2 HMAC SHA-256 X-Hub-Signature-256 verification
+    const rawBody = Buffer.from(JSON.stringify({ object: 'whatsapp_business_account', entry: [] }), 'utf8');
+    const validSig = 'sha256=' + crypto.createHmac('sha256', baseConfig.appSecret).update(rawBody).digest('hex');
+    t.eq(verifyWhatsAppSignature(rawBody, validSig, baseConfig.appSecret), true, 'HMAC signature check passes on exact raw body');
+    const tamperedBody = Buffer.from(JSON.stringify({ object: 'tampered', entry: [] }), 'utf8');
+    t.eq(verifyWhatsAppSignature(tamperedBody, validSig, baseConfig.appSecret), false, 'HMAC signature check rejects tampered body');
+    t.eq(verifyWhatsAppSignature(rawBody, undefined, baseConfig.appSecret), false, 'HMAC signature check rejects missing signature header');
+
+    // 10.3 Phone normalization & masking
+    t.eq(normalizePhoneLast10('+91 98401-23456'), '9840123456', 'Normalizes formatted +91 phone number to last 10 digits');
+    t.eq(maskPhone('+919840123456'), '******3456', 'Masks phone number in logs leaving only last 4 digits');
+
+    // 10.4 Audio voice note (Tamil) -> download OGG -> transcribe -> save -> reply in Tamil
+    {
+      const { store, savedLogs } = createMockStore();
+      const { fetchFn, replies, authHeadersSeen } = createMockFetch();
+      const res = await processWhatsAppWebhookPayload(
+        makePayload({
+          id: 'wamid.audio.1',
+          from: '919840123456',
+          type: 'audio',
+          audio: { id: 'media_101', mime_type: 'audio/ogg', duration: 12 }
+        }),
+        {
+          config: baseConfig,
+          store,
+          fetchFn,
+          now: () => FIXED_NOW,
+          logger: silentLogger,
+          transcribe: async (_b64, mime) => {
+            t.eq(mime, 'audio/ogg', 'Passes audio/ogg MIME type to transcribeAudioVoice');
+            return { transcript: 'தக்காளி வரவு 50 கிலோ கழிவு 2 கிலோ' };
+          }
+        },
+        new SenderRateLimiter(WHATSAPP_RATE_LIMIT_PER_HOUR)
+      );
+      t.eq(res.processed, 1, 'Processes Tamil voice note end-to-end');
+      t.eq(savedLogs.length, 1, 'Saves one StockLogItem record for Tamil voice note');
+      t.eq(savedLogs[0].uid, 'uid_vendor_1', 'Writes stock log under matched vendor uid');
+      t.eq(savedLogs[0].log.commodity, 'Tomato', 'Maps தக்காளி to Tomato commodity');
+      t.eq(savedLogs[0].log.arrivedKg, 50, 'Saves arrivedKg=50 matching schema');
+      t.eq(savedLogs[0].log.soldKg, 41, 'Uses parseSpokenStockEntry default ~85% sell-through estimate (soldKg=41)');
+      t.eq(savedLogs[0].log.wasteKg, 2, 'Saves wasteKg=2 matching schema');
+      t.eq(savedLogs[0].log.unsoldKg, 7, 'Balances unsoldKg=7 (50 - 41 - 2) matching existing voice parser');
+      t.assert(
+        authHeadersSeen.every((h) => h === `Bearer ${baseConfig.accessToken}`),
+        'Sends Bearer WHATSAPP_ACCESS_TOKEN on Graph API media & reply calls'
+      );
+      t.assert(
+        replies.length === 1 && replies[0].body.includes('கேட்டது:') && replies[0].body.includes('வரவு: 50 கிலோ'),
+        'Replies in Tamil with transcript, kg breakdown, and tip'
+      );
+    }
+
+    // 10.5 Text message (English) -> parse -> save -> reply in English
+    {
+      const { store, savedLogs } = createMockStore();
+      const { fetchFn, replies } = createMockFetch();
+      const res = await processWhatsAppWebhookPayload(
+        makePayload({
+          id: 'wamid.text.1',
+          from: '+91 98401 23456',
+          type: 'text',
+          text: { body: 'Onion arrival 40 kg sold 30 kg waste 2 kg' }
+        }),
+        { config: baseConfig, store, fetchFn, now: () => FIXED_NOW, logger: silentLogger },
+        new SenderRateLimiter(WHATSAPP_RATE_LIMIT_PER_HOUR)
+      );
+      t.eq(res.processed, 1, 'Processes English text message');
+      t.eq(savedLogs[0]?.log.commodity, 'Onion', 'Detects Onion commodity from text');
+      t.eq(savedLogs[0]?.log.unsoldKg, 8, 'Balances 40 arrival - 30 sold - 2 waste = 8 kg unsold');
+      t.assert(
+        replies.length === 1 && replies[0].body.includes('Heard:') && replies[0].body.includes('Unsold: 8 kg'),
+        'Replies in English with summary and forecast tip'
+      );
+    }
+
+    // 10.6 Unknown sender number -> bilingual register prompt, no stock log
+    {
+      const { store, savedLogs } = createMockStore({});
+      const { fetchFn, replies } = createMockFetch();
+      const res = await processWhatsAppWebhookPayload(
+        makePayload({
+          id: 'wamid.unknown.1',
+          from: '919999988888',
+          type: 'text',
+          text: { body: 'Tomato arrival 20 kg' }
+        }),
+        { config: baseConfig, store, fetchFn, now: () => FIXED_NOW, logger: silentLogger },
+        new SenderRateLimiter(WHATSAPP_RATE_LIMIT_PER_HOUR)
+      );
+      t.eq(res.unknownVendors, 1, 'Flags unregistered sender as unknownVendors');
+      t.eq(savedLogs.length, 0, 'Does not save stock log for unknown sender');
+      t.assert(
+        replies[0]?.body.includes('Register in SanthAI app first') && replies[0]?.body.includes('முதலில் SanthAI'),
+        'Sends bilingual registration prompt for unknown number'
+      );
+    }
+
+    // 10.7 Duplicate message ID (Meta retry) -> idempotent skip
+    {
+      const { store, savedLogs } = createMockStore();
+      const { fetchFn, replies } = createMockFetch();
+      const limiter = new SenderRateLimiter(WHATSAPP_RATE_LIMIT_PER_HOUR);
+      const dupPayload = makePayload({
+        id: 'wamid.dup.1',
+        from: '919840123456',
+        type: 'text',
+        text: { body: 'Tomato arrival 30 kg waste 1 kg' }
+      });
+      await processWhatsAppWebhookPayload(dupPayload, { config: baseConfig, store, fetchFn, now: () => FIXED_NOW, logger: silentLogger }, limiter);
+      const retryRes = await processWhatsAppWebhookPayload(dupPayload, { config: baseConfig, store, fetchFn, now: () => FIXED_NOW, logger: silentLogger }, limiter);
+      t.eq(retryRes.skippedDuplicates, 1, 'Skips duplicate Meta retry message ID');
+      t.eq(savedLogs.length, 1, 'Writes stock log only once across duplicate webhook deliveries');
+      t.eq(replies.length, 1, 'Sends WhatsApp reply only once across duplicate webhook deliveries');
+    }
+
+    // 10.8 Unsupported message type -> help text
+    {
+      const { store, savedLogs } = createMockStore();
+      const { fetchFn, replies } = createMockFetch();
+      const res = await processWhatsAppWebhookPayload(
+        makePayload({ id: 'wamid.sticker.1', from: '919840123456', type: 'sticker' }),
+        { config: baseConfig, store, fetchFn, now: () => FIXED_NOW, logger: silentLogger },
+        new SenderRateLimiter(WHATSAPP_RATE_LIMIT_PER_HOUR)
+      );
+      t.eq(res.processed, 1, 'Handles unsupported sticker message gracefully');
+      t.eq(savedLogs.length, 0, 'Does not write stock log for unsupported message type');
+      t.assert(replies[0]?.body.includes('Send a voice note or text'), 'Replies with short bilingual usage help text');
+    }
+
+    // 10.9 Audio duration & size limits reject before calling transcribe
+    {
+      const { store } = createMockStore();
+      const { fetchFn, replies } = createMockFetch();
+      let transcribeCalled = false;
+      const longRes = await processWhatsAppWebhookPayload(
+        makePayload({
+          id: 'wamid.long.1',
+          from: '919840123456',
+          type: 'audio',
+          audio: { id: 'media_long', duration: WHATSAPP_MAX_AUDIO_DURATION_SEC + 15 }
+        }),
+        {
+          config: baseConfig,
+          store,
+          fetchFn,
+          now: () => FIXED_NOW,
+          logger: silentLogger,
+          transcribe: async () => {
+            transcribeCalled = true;
+            return { transcript: '' };
+          }
+        },
+        new SenderRateLimiter(WHATSAPP_RATE_LIMIT_PER_HOUR)
+      );
+      t.eq(longRes.processed, 1, 'Handles overly long audio note without throwing');
+      t.eq(transcribeCalled, false, 'Does not invoke transcribe when duration exceeds 120s');
+      t.assert(replies[0]?.body.includes('too long'), 'Notifies vendor when audio duration exceeds 120s');
+
+      const largeFetch = createMockFetch({ audioBytes: 128, mediaFileSize: WHATSAPP_MAX_AUDIO_BYTES + 1024 });
+      const largeRes = await processWhatsAppWebhookPayload(
+        makePayload({
+          id: 'wamid.large.1',
+          from: '919840123456',
+          type: 'audio',
+          audio: { id: 'media_large', duration: 10 }
+        }),
+        {
+          config: baseConfig,
+          store,
+          fetchFn: largeFetch.fetchFn,
+          now: () => FIXED_NOW,
+          logger: silentLogger,
+          transcribe: async () => {
+            transcribeCalled = true;
+            return { transcript: '' };
+          }
+        },
+        new SenderRateLimiter(WHATSAPP_RATE_LIMIT_PER_HOUR)
+      );
+      t.eq(largeRes.errors, 1, 'Rejects audio exceeding 5 MB size cap');
+      t.eq(transcribeCalled, false, 'Does not invoke transcribe when audio exceeds 5 MB');
+      t.assert(largeFetch.replies[0]?.body.includes('5 MB'), 'Notifies vendor when audio exceeds 5 MB limit');
+    }
+
+    // 10.10 Per-sender rate limit (20 msgs/hour)
+    {
+      const { store } = createMockStore();
+      const { fetchFn, replies } = createMockFetch();
+      const limiter = new SenderRateLimiter(WHATSAPP_RATE_LIMIT_PER_HOUR);
+      for (let i = 1; i <= WHATSAPP_RATE_LIMIT_PER_HOUR; i++) {
+        await processWhatsAppWebhookPayload(
+          makePayload({ id: `wamid.rl.${i}`, from: '919840123456', type: 'sticker' }),
+          { config: baseConfig, store, fetchFn, now: () => FIXED_NOW, logger: silentLogger },
+          limiter
+        );
+      }
+      const blockedRes = await processWhatsAppWebhookPayload(
+        makePayload({ id: 'wamid.rl.21', from: '919840123456', type: 'sticker' }),
+        { config: baseConfig, store, fetchFn, now: () => FIXED_NOW, logger: silentLogger },
+        limiter
+      );
+      t.eq(blockedRes.rejectedRateLimit, 1, 'Blocks 21st message within 1 hour per sender');
+      t.assert(replies[replies.length - 1]?.body.includes('Rate limit reached'), 'Sends rate limit notice on 21st message');
+    }
+
+    // 10.11 Transcription failure fallback
+    {
+      const { store, savedLogs } = createMockStore();
+      const { fetchFn, replies } = createMockFetch();
+      const res = await processWhatsAppWebhookPayload(
+        makePayload({
+          id: 'wamid.err.1',
+          from: '919840123456',
+          type: 'audio',
+          audio: { id: 'media_err', duration: 8 }
+        }),
+        {
+          config: baseConfig,
+          store,
+          fetchFn,
+          now: () => FIXED_NOW,
+          logger: silentLogger,
+          transcribe: async () => {
+            throw new Error('Upstream audio error');
+          }
+        },
+        new SenderRateLimiter(WHATSAPP_RATE_LIMIT_PER_HOUR)
+      );
+      t.eq(res.errors, 1, 'Catches transcription error cleanly without crashing webhook');
+      t.eq(savedLogs.length, 0, 'Does not write partial stock log on transcription failure');
+      t.assert(
+        replies[0]?.body.includes('Could not understand, please try again') && replies[0]?.body.includes('புரியவில்லை'),
+        'Replies with bilingual retry message on failure'
+      );
+    }
   });
 
   const exitCode = runner.reportAndGetExitCode();

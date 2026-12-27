@@ -26,6 +26,13 @@ import {
   WHOLESALE_TO_RETAIL_GAP_FINDINGS
 } from './src/data/marketIntelligence';
 import { requireAuth, AuthRequest } from './src/middleware/auth.ts';
+import {
+  isWhatsAppEnabled,
+  loadWhatsAppConfig,
+  verifyWhatsAppChallenge,
+  verifyWhatsAppSignature,
+  processWhatsAppWebhookPayload
+} from './src/services/whatsappService';
 import { getOrCreateUser } from './src/db/users.ts';
 import {
   addKhataTransactionRecord,
@@ -52,7 +59,16 @@ app.use((_req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '15mb' }));
+app.use(
+  express.json({
+    limit: '15mb',
+    verify: (req: Request & { rawBody?: Buffer }, _res: Response, buf: Buffer) => {
+      if (req.originalUrl && req.originalUrl.startsWith('/api/whatsapp/webhook')) {
+        req.rawBody = Buffer.from(buf);
+      }
+    }
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // --- Phase 2: In-memory per-IP rate limiter & optional Firebase ID token auth ---
@@ -199,6 +215,44 @@ app.get('/api/health', (req: Request, res: Response) => {
     timestamp: new Date().toISOString(),
     hasGeminiKey: Boolean(process.env.GEMINI_API_KEY)
   });
+});
+
+// Opt-in Meta WhatsApp Cloud API Webhook (active only when WHATSAPP_ENABLED=true)
+app.get('/api/whatsapp/webhook', (req: Request, res: Response) => {
+  if (!isWhatsAppEnabled()) {
+    return res.status(404).json({ error: 'WhatsApp webhook is disabled' });
+  }
+  const config = loadWhatsAppConfig();
+  const check = verifyWhatsAppChallenge(
+    req.query['hub.mode'],
+    req.query['hub.verify_token'],
+    req.query['hub.challenge'],
+    config.verifyToken
+  );
+  return res.status(check.status).send(check.body);
+});
+
+app.post('/api/whatsapp/webhook', (req: Request & { rawBody?: Buffer }, res: Response) => {
+  if (!isWhatsAppEnabled()) {
+    return res.status(404).json({ error: 'WhatsApp webhook is disabled' });
+  }
+  const config = loadWhatsAppConfig();
+  if (!config.appSecret) {
+    return res.status(503).json({ error: 'WHATSAPP_APP_SECRET is not configured' });
+  }
+
+  const signature = req.headers['x-hub-signature-256'];
+  const sigHeader = Array.isArray(signature) ? signature[0] : signature;
+  if (!verifyWhatsAppSignature(req.rawBody, sigHeader, config.appSecret)) {
+    return res.status(401).json({ error: 'Invalid X-Hub-Signature-256 signature' });
+  }
+
+  // Acknowledge Meta immediately, then process asynchronously
+  res.status(200).json({ status: 'received' });
+  void processWhatsAppWebhookPayload(req.body, { config }).catch((err) => {
+    console.error('[WhatsApp] Async webhook processing failed:', err?.message || err);
+  });
+  return undefined;
 });
 
 /**

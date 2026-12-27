@@ -15,9 +15,9 @@
 
 SanthAI is an offline-first Progressive Web Application (PWA) designed for informal produce vendors in Tamil Nadu mandis (calibrated around Koyambedu, Mattuthavani, M.G.R. Coimbatore, Salem, Oddanchatram, and Trichy). It helps vendors log daily arrivals/sales/wastage, estimate next-day stock using **Single Exponential Smoothing (SES)**, compare stall prices against mandi wholesale ranges using **Z-score outlier rules**, list surplus stock for clearance in **ResQ**, and track customer credit in a **Digital Khata**.
 
-**Current honest scope (37% completion, 88/88 tests passing in <100 ms):**
-- Implemented: React 19 + Vite PWA, Express server (`server.ts`), Firebase Auth + Firestore rules (default-deny), optional Cloud SQL PostgreSQL workspace sync, deterministic SES/Z-score/markdown/Khata/voice-parser engines, ResQ marketplace UI with UPI intent links, server-side AI proxy routes with abuse protection, and a 9-suite Mandi Lab test runner (including 200 seeded property-based invariants, an E2E market day flow, and a 14-day Tomato notebook SES backtest).
-- Not yet implemented (Phase 5 backlog): Live Meta WhatsApp Cloud API webhook (currently uses `wa.me` deep links only), Razorpay/Cashfree test-mode payment links (currently simulated/manual UPI intent), API/Playwright integration tests, and a real vendor field pilot.
+**Current honest scope (37% Review 1 baseline, 132/132 tests passing in <150 ms):**
+- Implemented: React 19 + Vite PWA, Express server (`server.ts`), Firebase Auth + Firestore rules (default-deny), optional Cloud SQL PostgreSQL workspace sync, deterministic SES/Z-score/markdown/Khata/voice-parser engines, ResQ marketplace UI with UPI intent links, server-side AI proxy routes with abuse protection, opt-in Meta WhatsApp Cloud API voice-note webhook (`WHATSAPP_ENABLED=false` default, requires user-owned Firebase IAM project for live writes), and a 10-suite Mandi Lab test runner (including 200 seeded property-based invariants, an E2E market day flow, a 14-day Tomato notebook SES backtest, and mocked WhatsApp webhook tests).
+- Not yet implemented (Phase 5 backlog): Live verified Meta WhatsApp production rollout, Razorpay/Cashfree test-mode payment links (currently simulated/manual UPI intent), API/Playwright integration tests, and a real vendor field pilot.
 
 ---
 
@@ -29,7 +29,7 @@ SanthAI is an offline-first Progressive Web Application (PWA) designed for infor
 | **Core Engines & Honest Data Layer** | 10% | 10% | **Completed** | SES forecasting, Z-score pricing corridor, ResQ markdown curve, Khata ledger, single-source mandi snapshot with daily cache and staleness badge. |
 | **Firebase Auth, Firestore Rules & Cloud SQL** | 5% | 5% | **Completed** | Google Sign-In, owner-only `users/{uid}/**`, default-deny `firestore.rules`, ResQ `ownerUid` ownership tagging, PostgreSQL Drizzle schema. |
 | **Multimodal AI Proxy Integrations** | 5% | 6% | **In Verification** | Proxy routes for Search, Maps, Image, Veo Video, Transcription, and Live Voice. *(See model verification TODO below.)* |
-| **Testing, Docs & CI** | 5% | 6% | **Completed** | **88 automated tests** across 9 suites (`npm test`, `test:fast`, `test:json`), `npm run lint` clean, MIT `LICENSE`, GitHub Actions CI workflow, split `/docs`. |
+| **Testing, Docs & CI** | 5% | 6% | **Completed** | **132 automated tests** across 10 suites (`npm test`, `test:fast`, `test:json`), `npm run lint` clean, MIT `LICENSE`, GitHub Actions CI workflow, split `/docs`. |
 | **Total Cumulative Progress** | **35%** | **37%** | **Target Met** | Honest baseline aligned across README and report. |
 
 ---
@@ -86,7 +86,7 @@ Run locally or in GitHub Actions (`.github/workflows/ci.yml`):
 
 ```bash
 npm run lint      # tsc --noEmit -> 0 errors
-npm test          # Full 9-suite Mandi Lab report -> 88 / 88 passing (~97 ms)
+npm test          # Full 10-suite Mandi Lab report -> 132 / 132 passing
 npm run test:fast # Compact suite table + failures only
 npm run test:json # Structured JSON output for CI
 ```
@@ -102,7 +102,8 @@ npm run test:json # Structured JSON output for CI
 | Suite 7: Honest Mandi Snapshot & Cache | Date parsing, `>2d` stale detection, `isLive: false` honesty, `dataNote`, market filter, pagination offset, limit cap (<=100), daily cache hit (12) |
 | Suite 8: Property-Based Invariant Fuzzing | 200 seeded PRNG (`20260911`) randomized market scenarios across Pricing, ResQ, Forecast, and UPI (4 invariants) |
 | Suite 9: E2E Market Day & 14-Day Backtest | 5:30 AM → 8:30 PM full stall day + 11 out-of-sample days on `VENDOR_NOTEBOOK_14_DAY_SALES`: **SES (α=0.45) MAPE = 14.2%** vs **Naive "yesterday" MAPE = 13.2%** (8) |
-| **Total Verified** | **88 passed, 0 failed (100%)** |
+| Suite 10: WhatsApp Cloud API Webhook | Mocked GET verify token, raw-body HMAC SHA-256, Tamil audio & English text parsing, phone normalization/masking, unknown vendor, duplicate retry idempotency, unsupported type, 5 MB / 120s limits, 20/hr rate limit, failure fallback (44) |
+| **Total Verified** | **132 passed, 0 failed (100%)** |
 
 ---
 
