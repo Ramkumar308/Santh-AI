@@ -1,0 +1,24 @@
+# GEMINI_API_KEY: Required for Gemini AI API calls.
+GEMINI_API_KEY="MY_GEMINI_API_KEY"
+
+# APP_URL: The URL where this applet is hosted.
+APP_URL="MY_APP_URL"
+
+# AGMARKNET_API_KEY: Data.gov.in Agmarknet API Key for live mandi commodity rates (server or edge)
+AGMARKNET_API_KEY=""
+VITE_AGMARKNET_API_KEY=""
+
+# VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY: Supabase configuration for Google Auth, Stock, Khata & ResQ PostgreSQL
+VITE_SUPABASE_URL=""
+VITE_SUPABASE_ANON_KEY=""
+
+# --- Abuse protection (all optional; defaults keep current behaviour) ---
+# RATE_LIMIT_PER_MIN: max paid-AI requests per IP per minute (/api/gemini/*, /api/generate-video)
+RATE_LIMIT_PER_MIN="30"
+# MAX_LIVE_SESSIONS_PER_IP: max simultaneous /live-ws voice sessions per IP
+MAX_LIVE_SESSIONS_PER_IP="3"
+# REQUIRE_AUTH: set "true" ONLY after client sends Firebase ID token
+# (Authorization: Bearer <token> for REST, ?token=<token> for /live-ws)
+REQUIRE_AUTH="false"
+# FIREBASE_API_KEY: web apiKey from firebase-applet-config.json (used to verify ID tokens)
+FIREBASE_API_KEY=""

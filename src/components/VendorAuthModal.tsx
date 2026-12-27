@@ -3,6 +3,7 @@ import { VendorProfile, Language } from '../types';
 import { AuthService } from '../services/auth';
 import { SupabaseService } from '../services/supabase';
 import { FirebaseService, auth } from '../services/firebase';
+import { SqlSyncService } from '../services/sqlSync';
 import { t } from '../utils/i18n';
 import {
   Store,
@@ -49,7 +50,10 @@ export const VendorAuthModal: React.FC<VendorAuthModalProps> = ({
   if (!isOpen) return null;
 
   const currentUser = auth.currentUser;
-  const isGoogleConnected = Boolean(currentUser || vendorProfile.email);
+  const isGoogleConnected = Boolean(
+    (currentUser && !currentUser.isAnonymous) ||
+    (vendorProfile.email && !vendorProfile.isSimulatedAuth)
+  );
 
   const handleGoogleSignIn = async () => {
     setIsSigningIn(true);
@@ -82,8 +86,9 @@ export const VendorAuthModal: React.FC<VendorAuthModalProps> = ({
       marketClosingHour: closingHour
     };
     AuthService.saveProfile(updated);
-    if (currentUser) {
+    if (currentUser && !currentUser.isAnonymous) {
       await FirebaseService.saveVendorProfile(currentUser.uid, updated);
+      await SqlSyncService.saveProfile(updated);
     }
     onUpdateProfile(updated);
     onClose();
@@ -101,7 +106,7 @@ export const VendorAuthModal: React.FC<VendorAuthModalProps> = ({
               <h3 className="font-bold text-slate-900 text-base">
                 {lang === 'ta' ? 'விற்பனையாளர் கணக்கு & கிளவுட் சேமிப்பு' : 'Vendor Account & Cloud Sync'}
               </h3>
-              <p className="text-[11px] text-slate-500">Google Firebase Auth & Firestore Persistence</p>
+              <p className="text-[11px] text-slate-500">Google Account &amp; Cloud Sync Persistence</p>
             </div>
           </div>
           <button
@@ -146,7 +151,7 @@ export const VendorAuthModal: React.FC<VendorAuthModalProps> = ({
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1">
                   <Cloud className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Cloud Firestore: <strong>ai-studio-santhai</strong></span>
+                  <span>{lang === 'ta' ? 'கிளவுட் ஒத்திசைவு செயலில் உள்ளது' : 'Cloud Account Sync Active'}</span>
                 </span>
                 {onManualCloudSync && (
                   <button
@@ -159,10 +164,6 @@ export const VendorAuthModal: React.FC<VendorAuthModalProps> = ({
                     <span>{isCloudSyncing ? 'Syncing...' : 'Sync Now'}</span>
                   </button>
                 )}
-              </div>
-              <div className="flex items-center justify-between text-[10px] text-slate-500">
-                <span>Supabase (Postgres): <strong>{SupabaseService.isConfigured() ? 'Connected' : 'Offline / Local Ready'}</strong></span>
-                <span className="text-emerald-700 font-bold">Auto-Sync</span>
               </div>
             </div>
           </div>

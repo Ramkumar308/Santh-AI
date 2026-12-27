@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { MapPin, Navigation, ExternalLink, RefreshCw, AlertCircle, Compass, Truck } from 'lucide-react';
 import { Language } from '../types';
+import { aiFetch } from '../utils/aiFetch';
 
 interface MandiMapsGroundingProps {
   lang: Language;
@@ -53,7 +54,7 @@ export const MandiMapsGrounding: React.FC<MandiMapsGroundingProps> = ({ lang }) 
         }
       }
 
-      const response = await fetch('/api/gemini/maps', {
+      const response = await aiFetch('/api/gemini/maps', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

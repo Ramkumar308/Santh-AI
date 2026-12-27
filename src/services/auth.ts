@@ -3,6 +3,7 @@ import { DEFAULT_VENDOR } from '../data/commodities';
 import { FirebaseService, auth } from './firebase';
 import { User, NextOrObserver, Unsubscribe } from 'firebase/auth';
 import { SupabaseService, supabase } from './supabase';
+import { SqlSyncService } from './sqlSync';
 
 export { supabase, SupabaseService };
 
@@ -57,6 +58,7 @@ export class AuthService {
       const result = await FirebaseService.signInWithGoogle();
       if (result.success && result.user) {
         const user = result.user;
+        await SqlSyncService.setSessionUser(user);
         const currentProfile = this.getCurrentProfile();
         const updatedProfile: VendorProfile = {
           ...currentProfile,
@@ -90,6 +92,7 @@ export class AuthService {
   }
 
   public static async signOut(): Promise<void> {
+    SqlSyncService.clearSessionToken();
     await FirebaseService.signOutVendor();
     if (SupabaseService.isConfigured()) {
       await SupabaseService.signOut();

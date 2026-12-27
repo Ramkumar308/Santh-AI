@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { aiFetch } from '../utils/aiFetch';
 import {
   Film,
   Upload,
@@ -205,7 +206,7 @@ export const VeoVideoAnimator: React.FC<VeoVideoAnimatorProps> = ({ lang }) => {
     }, 1000);
 
     try {
-      const resp = await fetch('/api/generate-video', {
+      const resp = await aiFetch('/api/generate-video', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

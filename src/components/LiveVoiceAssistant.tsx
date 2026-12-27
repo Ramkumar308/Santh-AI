@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Radio, Mic, MicOff, Volume2, VolumeX, Send, RefreshCw, AlertCircle, Bot, User, Sparkles } from 'lucide-react';
 import { Language } from '../types';
+import { aiFetch } from '../utils/aiFetch';
 
 interface LiveVoiceAssistantProps {
   lang: Language;
@@ -99,7 +100,7 @@ export const LiveVoiceAssistant: React.FC<LiveVoiceAssistantProps> = ({ lang }) 
         parts: [{ text: t.text }]
       }));
 
-      const response = await fetch('/api/gemini/live-conversation', {
+      const response = await aiFetch('/api/gemini/live-conversation', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

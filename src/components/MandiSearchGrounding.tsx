@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Search, Globe, ExternalLink, RefreshCw, AlertCircle, TrendingUp, HelpCircle, Copy, Check } from 'lucide-react';
 import { Language } from '../types';
+import { aiFetch } from '../utils/aiFetch';
 
 interface MandiSearchGroundingProps {
   lang: Language;
@@ -38,7 +39,7 @@ export const MandiSearchGrounding: React.FC<MandiSearchGroundingProps> = ({ lang
     setError(null);
 
     try {
-      const response = await fetch('/api/gemini/search', {
+      const response = await aiFetch('/api/gemini/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: q, language: lang })

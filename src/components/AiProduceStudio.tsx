@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Sparkles, Image as ImageIcon, Wand2, Download, RefreshCw, AlertCircle, CheckCircle } from 'lucide-react';
 import { Language } from '../types';
+import { aiFetch } from '../utils/aiFetch';
 
 interface AiProduceStudioProps {
   lang: Language;
@@ -51,7 +52,7 @@ export const AiProduceStudio: React.FC<AiProduceStudioProps> = ({ lang }) => {
     setError(null);
 
     try {
-      const response = await fetch('/api/gemini/image', {
+      const response = await aiFetch('/api/gemini/image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

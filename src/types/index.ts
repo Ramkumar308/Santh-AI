@@ -67,6 +67,9 @@ export interface PriceStatus {
   source: string;
   apiLatencyMs?: number;
   error?: string;
+  dataNote?: string;
+  arrivalDate?: string;
+  isStale?: boolean;
 }
 
 export interface VendorPricing {
@@ -188,6 +191,7 @@ export interface ResQChatMessage {
 
 export interface ResQLotItem {
   id: string;
+  ownerUid?: string;
   commodity: CommodityType;
   vendorName: string;
   vendorStall: string;

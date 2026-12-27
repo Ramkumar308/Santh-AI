@@ -9,7 +9,7 @@ import {
   query,
   orderBy
 } from 'firebase/firestore';
-import { db } from '../firebase';
+import { db, auth } from './firebase';
 import {
   CommodityType,
   DailyStockLog,
@@ -21,6 +21,7 @@ import {
 } from '../types';
 import { COMMODITIES } from '../data/commodities';
 import { SoundEffects } from '../utils/audioHaptics';
+import { SqlSyncService } from './sqlSync';
 
 export const DEFAULT_BUYER_PROFILES: BuyerProfile[] = [
   {
@@ -172,6 +173,7 @@ export class ResQSyncService {
 
       const lotItem: ResQLotItem = {
         id: lotId,
+        ...(auth.currentUser?.uid ? { ownerUid: auth.currentUser.uid } : {}),
         commodity: comm,
         vendorName: vendor.name,
         vendorStall: vendor.stallNumber,
@@ -373,20 +375,25 @@ export class ResQSyncService {
    * Post a new surplus lot from vendor stock
    */
   public static async createLot(lot: ResQLotItem): Promise<void> {
+    const lotWithOwner: ResQLotItem = {
+      ...lot,
+      ...(auth.currentUser?.uid ? { ownerUid: lot.ownerUid || auth.currentUser.uid } : {})
+    };
     const cached = this.getCachedLots();
-    const updated = [lot, ...cached.filter(l => l.id !== lot.id)];
+    const updated = [lotWithOwner, ...cached.filter(l => l.id !== lotWithOwner.id)];
     this.setCachedLots(updated);
 
     if (bc) {
-      bc.postMessage({ type: 'RESQ_LOTS_UPDATED', lotId: lot.id });
+      bc.postMessage({ type: 'RESQ_LOTS_UPDATED', lotId: lotWithOwner.id });
     }
 
     try {
-      const lotRef = doc(db, 'resq_lots', lot.id);
-      await setDoc(lotRef, lot);
+      const lotRef = doc(db, 'resq_lots', lotWithOwner.id);
+      await setDoc(lotRef, lotWithOwner);
     } catch (err) {
       console.debug('Firestore createLot offline note:', err);
     }
+    void SqlSyncService.saveResqListings(updated);
   }
 
   /**
@@ -522,6 +529,7 @@ export class ResQSyncService {
       } catch (e) {
         console.debug('Firestore accept offer note:', e);
       }
+      void SqlSyncService.saveResqListings(lots);
     } else {
       await this.sendMessage(lotId, {
         lotId,
@@ -578,6 +586,7 @@ export class ResQSyncService {
         agreedPricePerKg: pricePerKg
       });
     } catch (e) {}
+    void SqlSyncService.saveResqListings(lots);
 
     if (bc) {
       bc.postMessage({ type: 'RESQ_LOTS_UPDATED', lotId: lot.id });
@@ -621,6 +630,7 @@ export class ResQSyncService {
         settledAmount
       });
     } catch (e) {}
+    void SqlSyncService.saveResqListings(lots);
 
     if (bc) {
       bc.postMessage({ type: 'RESQ_LOTS_UPDATED', lotId });

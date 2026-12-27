@@ -26,6 +26,7 @@ import { AgmarknetService } from './services/agmarknet';
 import { AuthService } from './services/auth';
 import { SupabaseService } from './services/supabase';
 import { FirebaseService, auth } from './services/firebase';
+import { SqlSyncService } from './services/sqlSync';
 import { User } from 'firebase/auth';
 import { ResQService } from './services/resq';
 import { PricingEngine } from './services/pricing';
@@ -167,18 +168,21 @@ export default function App() {
     };
   });
 
-  // Google Firebase Auth & Cloud Firestore sync state
-  const [currentUser, setCurrentUser] = useState<User | null>(() => auth.currentUser);
+  // Google Firebase Auth & Cloud sync state
+  const [currentUser, setCurrentUser] = useState<User | null>(() =>
+    auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser : null
+  );
   const [cloudSyncStatus, setCloudSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
 
   // Manual cloud merge trigger
   const handleManualCloudSync = async () => {
     const user = auth.currentUser;
-    if (!user) return;
+    if (!user || user.isAnonymous) return;
     setIsCloudSyncing(true);
     setCloudSyncStatus('syncing');
     try {
+      await SqlSyncService.setSessionUser(user);
       const merged = await FirebaseService.mergeOfflineDataToCloud(
         user.uid,
         stockLogs,
@@ -186,10 +190,41 @@ export default function App() {
         vendorProfile,
         vendorPrices
       );
-      if (merged.profile) setVendorProfile(merged.profile);
-      if (merged.stockLogs && merged.stockLogs.length > 0) setStockLogs(merged.stockLogs);
-      if (merged.khataCustomers && merged.khataCustomers.length > 0) setKhataCustomers(merged.khataCustomers);
-      if (merged.vendorPrices) setVendorPrices(merged.vendorPrices);
+
+      const sqlWorkspace = await SqlSyncService.syncWorkspace({
+        profile: merged.profile || vendorProfile,
+        vendorPrices: (merged.vendorPrices || vendorPrices) as Record<CommodityType, number>,
+        stockLogs: merged.stockLogs && merged.stockLogs.length > 0 ? merged.stockLogs : stockLogs,
+        khataCustomers:
+          merged.khataCustomers && merged.khataCustomers.length > 0
+            ? merged.khataCustomers
+            : khataCustomers,
+        bulkOrders,
+        resqListings: ResQSyncService.getCachedLots()
+      });
+
+      if (sqlWorkspace) {
+        if (sqlWorkspace.profile) {
+          setVendorProfile((prev) => ({
+            ...prev,
+            ...sqlWorkspace.profile,
+            email: user.email || prev.email,
+            photoURL: user.photoURL || prev.photoURL
+          }));
+        }
+        if (sqlWorkspace.stockLogs.length > 0) setStockLogs(sqlWorkspace.stockLogs);
+        if (sqlWorkspace.khataCustomers.length > 0) setKhataCustomers(sqlWorkspace.khataCustomers);
+        if (sqlWorkspace.bulkOrders.length > 0) setBulkOrders(sqlWorkspace.bulkOrders);
+        if (sqlWorkspace.vendorPrices) {
+          setVendorPrices((prev) => ({ ...prev, ...sqlWorkspace.vendorPrices }));
+        }
+      } else {
+        if (merged.profile) setVendorProfile(merged.profile);
+        if (merged.stockLogs && merged.stockLogs.length > 0) setStockLogs(merged.stockLogs);
+        if (merged.khataCustomers && merged.khataCustomers.length > 0) setKhataCustomers(merged.khataCustomers);
+        if (merged.vendorPrices) setVendorPrices(merged.vendorPrices);
+      }
+
       setCloudSyncStatus('synced');
     } catch (err) {
       console.warn('Manual cloud sync failed:', err);
@@ -202,10 +237,50 @@ export default function App() {
   // Firebase Auth listener and automatic offline-to-cloud merge
   useEffect(() => {
     const unsubscribeAuth = FirebaseService.onAuthStateChanged(async (user) => {
-      setCurrentUser(user);
-      if (user) {
+      setCurrentUser(user && !user.isAnonymous ? user : null);
+      if (user && !user.isAnonymous) {
         setCloudSyncStatus('syncing');
+        await SqlSyncService.setSessionUser(user);
+
         try {
+          const existingSqlWorkspace = await SqlSyncService.fetchWorkspace();
+          if (
+            existingSqlWorkspace &&
+            (existingSqlWorkspace.stockLogs.length > 0 ||
+              existingSqlWorkspace.khataCustomers.length > 0 ||
+              existingSqlWorkspace.profile)
+          ) {
+            if (existingSqlWorkspace.profile) {
+              setVendorProfile((prev) => ({
+                ...prev,
+                ...existingSqlWorkspace.profile,
+                email: user.email || prev.email,
+                photoURL: user.photoURL || prev.photoURL
+              }));
+            }
+            if (existingSqlWorkspace.stockLogs.length > 0) {
+              setStockLogs(existingSqlWorkspace.stockLogs);
+            }
+            if (existingSqlWorkspace.khataCustomers.length > 0) {
+              setKhataCustomers(existingSqlWorkspace.khataCustomers);
+            }
+            if (existingSqlWorkspace.bulkOrders.length > 0) {
+              setBulkOrders(existingSqlWorkspace.bulkOrders);
+            }
+            if (existingSqlWorkspace.vendorPrices) {
+              setVendorPrices((prev) => ({ ...prev, ...existingSqlWorkspace.vendorPrices }));
+            }
+          } else {
+            await SqlSyncService.syncWorkspace({
+              profile: vendorProfile,
+              vendorPrices,
+              stockLogs,
+              khataCustomers,
+              bulkOrders,
+              resqListings: ResQSyncService.getCachedLots()
+            });
+          }
+
           const merged = await FirebaseService.mergeOfflineDataToCloud(
             user.uid,
             stockLogs,
@@ -213,10 +288,7 @@ export default function App() {
             vendorProfile,
             vendorPrices
           );
-          if (merged.profile) setVendorProfile(merged.profile);
-          if (merged.stockLogs && merged.stockLogs.length > 0) setStockLogs(merged.stockLogs);
-          if (merged.khataCustomers && merged.khataCustomers.length > 0) setKhataCustomers(merged.khataCustomers);
-          if (merged.vendorPrices) setVendorPrices(merged.vendorPrices);
+          if (!existingSqlWorkspace?.profile && merged.profile) setVendorProfile(merged.profile);
           setCloudSyncStatus('synced');
         } catch (err) {
           console.warn('Initial cloud merge error:', err);
@@ -236,6 +308,7 @@ export default function App() {
           unsubscribeCloud();
         };
       } else {
+        SqlSyncService.clearSessionToken();
         setCloudSyncStatus('idle');
       }
     });
@@ -414,21 +487,30 @@ export default function App() {
       id: `log_${Date.now()}`
     };
     setStockLogs(prev => [...prev, entry]);
+    void SqlSyncService.saveStockLog(entry);
   };
 
   // Update vendor's selling price (recalculates Z-score and Trust Score live)
   const handleUpdateVendorPrice = (commodity: CommodityType, newPrice: number) => {
-    setVendorPrices(prev => ({
-      ...prev,
-      [commodity]: newPrice
-    }));
+    setVendorPrices(prev => {
+      const updated = {
+        ...prev,
+        [commodity]: newPrice
+      };
+      void SqlSyncService.saveProfile(vendorProfile, updated);
+      return updated;
+    });
   };
 
   // Toggle claiming an institutional bulk order (feeds directly into stock forecast)
   const handleToggleClaimBulkOrder = (orderId: string) => {
-    setBulkOrders(prev =>
-      prev.map(o => (o.id === orderId ? { ...o, claimedByVendor: !o.claimedByVendor } : o))
-    );
+    setBulkOrders(prev => {
+      const updated = prev.map(o =>
+        o.id === orderId ? { ...o, claimedByVendor: !o.claimedByVendor } : o
+      );
+      void SqlSyncService.saveBulkOrders(updated);
+      return updated;
+    });
   };
 
   // Khata ledger transaction recorder
@@ -452,6 +534,15 @@ export default function App() {
 
         const latePenalty = paymentTxs.reduce((sum, t) => sum + (t.daysDelayed || 0) * 10, 0);
         const newRiskScore = Math.min(100, Math.max(5, Math.round(latePenalty / (paymentTxs.length || 1))));
+        const newRiskLevel = newRiskScore > 60 ? 'High' : newRiskScore > 30 ? 'Medium' : 'Low';
+
+        void SqlSyncService.saveKhataTransaction(customerId, newTx, {
+          totalDue: newTotalDue,
+          riskScore: newRiskScore,
+          riskLevel: newRiskLevel,
+          onTimePaymentRatio: onTimeRatio,
+          lastPurchaseDate: tx.date
+        });
 
         return {
           ...cust,
@@ -459,7 +550,7 @@ export default function App() {
           transactions: updatedTxs,
           onTimePaymentRatio: onTimeRatio,
           riskScore: newRiskScore,
-          riskLevel: newRiskScore > 60 ? 'High' : newRiskScore > 30 ? 'Medium' : 'Low'
+          riskLevel: newRiskLevel
         };
       })
     );
@@ -486,6 +577,7 @@ export default function App() {
       ] : []
     };
     setKhataCustomers(prev => [newEntry, ...prev]);
+    void SqlSyncService.saveKhataCustomer(newEntry);
   };
 
   // Calculate active surplus alert count (>5kg unsold)
@@ -653,7 +745,7 @@ export default function App() {
             onChangeResqUserRole={handleRoleChange}
             activeBuyer={activeBuyerProfile}
             onChangeActiveBuyer={setActiveBuyerProfile}
-            isGoogleConnected={Boolean(currentUser || vendorProfile.email)}
+            isGoogleConnected={Boolean((currentUser && !currentUser.isAnonymous) || (vendorProfile.email && !vendorProfile.isSimulatedAuth))}
             cloudSyncStatus={cloudSyncStatus}
           />
 

@@ -153,7 +153,7 @@ export const PricesModule: React.FC<PricesModuleProps> = ({
                 }`}
               />
               <span className="font-extrabold">
-                {priceStatus.isLive ? 'LIVE' : 'CACHED'}
+                {priceStatus.isLive ? 'Live Agmarknet' : 'Reference data'}
               </span>
               <span className="opacity-80 font-normal">
                 • {priceStatus.source}
@@ -162,11 +162,23 @@ export const PricesModule: React.FC<PricesModuleProps> = ({
 
             <span className="text-slate-400 text-[11px] flex items-center gap-1">
               <Clock className="w-3.5 h-3.5 text-slate-500" />
-              <span>{lang === 'ta' ? 'புதுப்பிக்கப்பட்டது:' : 'Updated:'} {priceStatus.lastUpdated}</span>
+              <span>
+                {lang === 'ta' ? 'வரவு தேதி:' : 'Arrival date:'}{' '}
+                <strong className="text-slate-200">{priceStatus.arrivalDate || mandiRecords[0]?.date || 'Unknown'}</strong>
+              </span>
             </span>
 
+            {priceStatus.isStale && (
+              <span className="px-2 py-0.5 rounded-md bg-rose-500/20 text-rose-200 border border-rose-400/40 text-[10px] font-bold flex items-center gap-1">
+                <AlertTriangle className="w-3 h-3" />
+                {lang === 'ta' ? 'பழைய தரவு (>2 நாள்)' : 'Stale (>2 days old)'}
+              </span>
+            )}
+
             <span className="px-2 py-0.5 rounded-md bg-emerald-950/80 text-emerald-300 border border-emerald-700/60 text-[10px] font-semibold">
-              {lang === 'ta' ? 'உண்மை மண்டி விலை தகவல் (Agmarknet data.gov.in)' : 'Agmarknet Mandi Prices (data.gov.in)'}
+              {priceStatus.isLive
+                ? (lang === 'ta' ? 'நேரலை Agmarknet (data.gov.in)' : 'Live Agmarknet (data.gov.in)')
+                : (lang === 'ta' ? 'குறிப்பு தரவு (Reference Snapshot)' : 'Reference Snapshot (not live)')}
             </span>
 
             {priceStatus.apiLatencyMs && (
@@ -221,16 +233,22 @@ export const PricesModule: React.FC<PricesModuleProps> = ({
               className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-              <span>{isRefreshing ? 'Syncing...' : '⚡ Fetch Real-Time Rates'}</span>
+              <span>{isRefreshing ? 'Syncing...' : priceStatus.isLive ? 'Refresh Live Rates' : 'Refresh Reference Snapshot'}</span>
             </button>
           </div>
         </div>
 
-        {/* Live Scrolling Mandi Rates Strip */}
+        {priceStatus.dataNote && !priceStatus.isLive && (
+          <div className="mt-2 px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200">
+            {priceStatus.dataNote}
+          </div>
+        )}
+
+        {/* Mandi Reference Strip */}
         <div className="pt-2.5 flex items-center gap-2 overflow-x-auto text-[11px] text-slate-300 whitespace-nowrap">
-          <span className="font-bold text-emerald-400 uppercase tracking-wider shrink-0 flex items-center gap-1">
-            <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-            Tamil Nadu Live Feed:
+          <span className="font-bold text-amber-300 uppercase tracking-wider shrink-0 flex items-center gap-1">
+            <Radio className="w-3.5 h-3.5 text-amber-300" />
+            {priceStatus.isLive ? 'Tamil Nadu Live Agmarknet:' : 'Tamil Nadu Reference Snapshot:'}
           </span>
           <div className="flex items-center gap-3">
             <span className="bg-slate-800/80 px-2.5 py-1 rounded-lg border border-slate-700">
@@ -269,10 +287,12 @@ export const PricesModule: React.FC<PricesModuleProps> = ({
             <div>
               <h3 className="font-extrabold text-slate-900 text-sm sm:text-base flex items-center gap-2">
                 <Building2 className="w-4 h-4 text-emerald-600" />
-                <span>Tamil Nadu Wholesale Mandis — Real-Time Arrivals & Price Depth</span>
+                <span>Tamil Nadu Wholesale Mandis — {priceStatus.isLive ? 'Live Agmarknet Arrivals & Price Depth' : 'Reference Snapshot Arrivals & Price Depth'}</span>
               </h3>
               <p className="text-xs text-slate-500">
-                Live official arrival tonnages and min / modal / max pricing reported across districts
+                {priceStatus.isLive
+                  ? 'Official arrival tonnages and min / modal / max pricing reported across districts'
+                  : `Reference snapshot dated ${priceStatus.arrivalDate || mandiRecords[0]?.date || 'Unknown'} (not live data)`}
               </p>
             </div>
             <span className="text-xs font-mono text-slate-400 bg-slate-100 px-2 py-1 rounded">
@@ -794,7 +814,7 @@ export const PricesModule: React.FC<PricesModuleProps> = ({
             }`}
           />
           <span className="font-semibold text-slate-700">
-            {priceStatus.isLive ? 'Real-Time Live Feed' : `Cached (${priceStatus.lastUpdated})`}
+            {priceStatus.isLive ? 'Live Agmarknet' : `Reference data (${priceStatus.arrivalDate || mandiRecords[0]?.date || 'Unknown'})`}
           </span>
         </div>
       </div>

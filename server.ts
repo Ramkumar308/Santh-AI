@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import http from 'http';
 import path from 'path';
@@ -17,13 +18,26 @@ import { KhataService } from './src/services/khata';
 import { parseSpokenStockEntry } from './src/services/voiceStockParser';
 import { CACHED_TN_MANDI_PRICES } from './src/data/commodities';
 import { CommodityType, DailyStockLog, BulkOrderBoardItem, KhataCustomer, VendorProfile } from './src/types';
-import { TN_MANDI_REALTIME_DATA } from './api/mandi-prices';
+import { fetchMandiPricesWithCache } from './src/data/mandiSnapshot';
 import {
   GOVERNMENT_PRICE_SOURCES,
   FIELD_COLLECTED_VENDOR_SURVEYS,
   VENDOR_NOTEBOOK_14_DAY_SALES,
   WHOLESALE_TO_RETAIL_GAP_FINDINGS
 } from './src/data/marketIntelligence';
+import { requireAuth, AuthRequest } from './src/middleware/auth.ts';
+import { getOrCreateUser } from './src/db/users.ts';
+import {
+  addKhataTransactionRecord,
+  getVendorWorkspaceData,
+  syncBulkOrders,
+  syncKhataCustomers,
+  syncResqListings,
+  syncStockLogs,
+  upsertKhataCustomer,
+  upsertStockLog,
+  upsertVendorProfile
+} from './src/db/queries.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,8 +45,152 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: '30mb' }));
-app.use(express.urlencoded({ extended: true, limit: '30mb' }));
+// Basic security headers (do NOT set X-Frame-Options because AI Studio runs in an iframe)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+
+// --- Phase 2: In-memory per-IP rate limiter & optional Firebase ID token auth ---
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const TOKEN_CACHE_TTL_MS = 5 * 60_000;
+const ipRateBuckets = new Map<string, { count: number; resetAt: number }>();
+const verifiedTokenCache = new Map<string, { uid: string; expiresAt: number }>();
+
+function getClientIp(req: http.IncomingMessage): string {
+  const xff = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(xff) ? xff[0] : xff;
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function getRateLimitPerMin(): number {
+  const parsed = Number.parseInt(process.env.RATE_LIMIT_PER_MIN || '30', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 30;
+}
+
+function getMaxLiveSessionsPerIp(): number {
+  const parsed = Number.parseInt(process.env.MAX_LIVE_SESSIONS_PER_IP || '3', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 3;
+}
+
+function isAuthRequiredForAi(): boolean {
+  return process.env.REQUIRE_AUTH === 'true';
+}
+
+async function verifyIdTokenWithIdentityToolkit(token: string): Promise<{ uid: string } | null> {
+  const now = Date.now();
+  const cached = verifiedTokenCache.get(token);
+  if (cached && cached.expiresAt > now) {
+    return { uid: cached.uid };
+  }
+
+  const apiKey = process.env.FIREBASE_API_KEY || '';
+  if (!apiKey) {
+    return null;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+        signal: controller.signal
+      }
+    );
+    clearTimeout(timeout);
+
+    if (!resp.ok) {
+      return null;
+    }
+
+    const data = await resp.json() as { users?: Array<{ localId?: string }> };
+    const uid = data?.users?.[0]?.localId;
+    if (!uid) {
+      return null;
+    }
+
+    // Prune expired cache entries opportunistically
+    if (verifiedTokenCache.size > 500) {
+      for (const [k, v] of verifiedTokenCache.entries()) {
+        if (v.expiresAt <= now) verifiedTokenCache.delete(k);
+      }
+    }
+
+    verifiedTokenCache.set(token, { uid, expiresAt: now + TOKEN_CACHE_TTL_MS });
+    return { uid };
+  } catch {
+    return null;
+  }
+}
+
+function paidAiRateLimiter(req: Request, res: Response, next: express.NextFunction) {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const limit = getRateLimitPerMin();
+
+  if (ipRateBuckets.size > 1000) {
+    for (const [k, v] of ipRateBuckets.entries()) {
+      if (v.resetAt <= now) ipRateBuckets.delete(k);
+    }
+  }
+
+  const existing = ipRateBuckets.get(ip);
+  if (!existing || existing.resetAt <= now) {
+    ipRateBuckets.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return next();
+  }
+
+  if (existing.count >= limit) {
+    const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      error: `Rate limit exceeded (${limit}/min). Retry after ${retryAfterSec}s.`
+    });
+  }
+
+  existing.count += 1;
+  return next();
+}
+
+async function requireOptionalAiAuth(req: Request, res: Response, next: express.NextFunction) {
+  if (!isAuthRequiredForAi()) {
+    return next();
+  }
+
+  if (!process.env.FIREBASE_API_KEY) {
+    return res.status(503).json({
+      error: 'Server auth is enabled (REQUIRE_AUTH=true) but FIREBASE_API_KEY is not configured.'
+    });
+  }
+
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Unauthorized: Missing Firebase ID token' });
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  const verified = await verifyIdTokenWithIdentityToolkit(token);
+  if (!verified) {
+    return res.status(401).json({ error: 'Unauthorized: Invalid Firebase ID token' });
+  }
+
+  return next();
+}
+
+// Protect paid AI routes with per-IP rate limiting and optional Firebase ID token auth
+app.use('/api/gemini', paidAiRateLimiter, requireOptionalAiAuth);
+app.use('/api/generate-video', paidAiRateLimiter, requireOptionalAiAuth);
 
 // Health Check
 app.get('/api/health', (req: Request, res: Response) => {
@@ -61,85 +219,21 @@ app.get(['/api/mandi-prices', '/api/prices/mandi'], async (req: Request, res: Re
   const requestedCommodity = (req.query.commodity as string)?.trim();
   const requestedMarket = (req.query.market as string)?.trim();
   const requestedDistrict = (req.query.district as string)?.trim();
-  const requestedLimit = parseInt(req.query.limit as string) || 50;
+  const requestedLimit = parseInt(req.query.limit as string, 10) || 50;
+  const requestedOffset = parseInt(req.query.offset as string, 10) || 0;
 
-  let rawRecords: any[] = [];
-  let source = 'Real-Time Tamil Nadu Mandi Feed';
-
-  if (apiKey) {
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000); // 8-second timeout as required
-      let url = `https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070?api-key=${encodeURIComponent(apiKey)}&format=json&limit=50`;
-      if (requestedState) {
-        url += `&filters[state]=${encodeURIComponent(requestedState)}`;
-      }
-      if (requestedCommodity) {
-        url += `&filters[commodity]=${encodeURIComponent(requestedCommodity)}`;
-      }
-      const response = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeout);
-
-      if (response.ok) {
-        const data = await response.json();
-        rawRecords = data.records || data;
-        source = 'Live Agmarknet API (data.gov.in)';
-      }
-    } catch (err) {
-      console.warn('Direct data.gov.in fetch failed in server.ts:', err);
-    }
-  }
-
-  if (!rawRecords || rawRecords.length === 0) {
-    rawRecords = TN_MANDI_REALTIME_DATA;
-  }
-
-  // Filter records
-  let filtered = [...rawRecords];
-  if (requestedCommodity) {
-    filtered = filtered.filter(r => (r.commodity || '').toLowerCase().includes(requestedCommodity.toLowerCase()));
-  }
-  if (requestedMarket) {
-    filtered = filtered.filter(r => (r.market || '').toLowerCase().includes(requestedMarket.toLowerCase()));
-  }
-  if (requestedDistrict) {
-    filtered = filtered.filter(r => (r.district || '').toLowerCase().includes(requestedDistrict.toLowerCase()));
-  }
-
-  // Limit records
-  filtered = filtered.slice(0, requestedLimit);
-
-  // Compute aggregate stats across matching records
-  let stats = null;
-  if (filtered.length > 0) {
-    const prices = filtered.map(r => parseFloat(r.modal_price || r.modalPricePerKg || '0')).filter(p => !isNaN(p) && p > 0);
-    if (prices.length > 0) {
-      const sum = prices.reduce((a, b) => a + b, 0);
-      const mean = Math.round((sum / prices.length) * 10) / 10;
-      const min = Math.min(...prices);
-      const max = Math.max(...prices);
-      const variance = prices.reduce((acc, val) => acc + Math.pow(val - mean, 2), 0) / (prices.length > 1 ? prices.length - 1 : 1);
-      const stdDev = Math.round(Math.max(1.5, Math.sqrt(variance)) * 10) / 10;
-
-      stats = {
-        mean,
-        stdDev,
-        min,
-        max,
-        sampleCount: prices.length
-      };
-    }
-  }
+  const payload = await fetchMandiPricesWithCache({
+    state: requestedState,
+    commodity: requestedCommodity,
+    market: requestedMarket,
+    district: requestedDistrict,
+    limit: requestedLimit,
+    offset: requestedOffset,
+    apiKey
+  });
 
   res.setHeader('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=1800');
-  return res.json({
-    status: 'ok',
-    source,
-    records: filtered,
-    total: filtered.length,
-    stats,
-    updatedAt: new Date().toISOString()
-  });
+  return res.json(payload);
 });
 
 /**
@@ -777,6 +871,153 @@ app.post('/api/video-download', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * 17. Authenticated Relational Workspace & Domain Persistence Endpoints
+ */
+app.get('/api/workspace', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const uid = req.user!.uid;
+    await getOrCreateUser(uid, req.user!.email || '', req.user!.name);
+    const workspace = await getVendorWorkspaceData(uid);
+    return res.json({ status: 'ok', workspace });
+  } catch (error: any) {
+    console.error('Failed to fetch workspace:', error);
+    return res.status(500).json({ error: error?.message || 'Failed to load workspace data' });
+  }
+});
+
+app.post('/api/workspace/sync', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const uid = req.user!.uid;
+    await getOrCreateUser(uid, req.user!.email || '', req.user!.name);
+
+    const { profile, vendorPrices, stockLogs, khataCustomers, bulkOrders, resqListings } = req.body || {};
+
+    if (profile || vendorPrices) {
+      await upsertVendorProfile(uid, profile || {}, vendorPrices);
+    }
+    if (Array.isArray(stockLogs) && stockLogs.length > 0) {
+      await syncStockLogs(uid, stockLogs);
+    }
+    if (Array.isArray(khataCustomers) && khataCustomers.length > 0) {
+      await syncKhataCustomers(uid, khataCustomers);
+    }
+    if (Array.isArray(bulkOrders) && bulkOrders.length > 0) {
+      await syncBulkOrders(uid, bulkOrders);
+    }
+    if (Array.isArray(resqListings) && resqListings.length > 0) {
+      await syncResqListings(uid, resqListings);
+    }
+
+    const workspace = await getVendorWorkspaceData(uid);
+    return res.json({ status: 'ok', workspace });
+  } catch (error: any) {
+    console.error('Failed to sync workspace:', error);
+    return res.status(500).json({ error: error?.message || 'Failed to sync workspace data' });
+  }
+});
+
+app.put('/api/profile', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const uid = req.user!.uid;
+    await getOrCreateUser(uid, req.user!.email || '', req.user!.name);
+    const { profile, vendorPrices } = req.body || {};
+    const saved = await upsertVendorProfile(uid, profile || {}, vendorPrices);
+    return res.json({ status: 'ok', profile: saved });
+  } catch (error: any) {
+    console.error('Failed to save vendor profile:', error);
+    return res.status(500).json({ error: error?.message || 'Failed to save vendor profile' });
+  }
+});
+
+app.post('/api/stock-logs', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const uid = req.user!.uid;
+    await getOrCreateUser(uid, req.user!.email || '', req.user!.name);
+    const { log, logs } = req.body || {};
+    if (log) {
+      const saved = await upsertStockLog(uid, log);
+      return res.json({ status: 'ok', log: saved });
+    }
+    if (Array.isArray(logs)) {
+      const saved = await syncStockLogs(uid, logs);
+      return res.json({ status: 'ok', count: saved.length });
+    }
+    return res.status(400).json({ error: 'Stock log payload is required' });
+  } catch (error: any) {
+    console.error('Failed to save stock logs:', error);
+    return res.status(500).json({ error: error?.message || 'Failed to save stock logs' });
+  }
+});
+
+app.post('/api/khata/customers', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const uid = req.user!.uid;
+    await getOrCreateUser(uid, req.user!.email || '', req.user!.name);
+    const { customer, customers } = req.body || {};
+    if (customer) {
+      const saved = await upsertKhataCustomer(uid, customer);
+      return res.json({ status: 'ok', customer: saved });
+    }
+    if (Array.isArray(customers)) {
+      const count = await syncKhataCustomers(uid, customers);
+      return res.json({ status: 'ok', count });
+    }
+    return res.status(400).json({ error: 'Customer payload is required' });
+  } catch (error: any) {
+    console.error('Failed to save khata customer:', error);
+    return res.status(500).json({ error: error?.message || 'Failed to save khata customer' });
+  }
+});
+
+app.post('/api/khata/transactions', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const uid = req.user!.uid;
+    await getOrCreateUser(uid, req.user!.email || '', req.user!.name);
+    const { customerId, transaction, metrics } = req.body || {};
+    if (!customerId || !transaction) {
+      return res.status(400).json({ error: 'customerId and transaction are required' });
+    }
+    const saved = await addKhataTransactionRecord(uid, customerId, transaction, metrics);
+    return res.json({ status: 'ok', transaction: saved });
+  } catch (error: any) {
+    console.error('Failed to save khata transaction:', error);
+    return res.status(500).json({ error: error?.message || 'Failed to save khata transaction' });
+  }
+});
+
+app.put('/api/bulk-orders', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const uid = req.user!.uid;
+    await getOrCreateUser(uid, req.user!.email || '', req.user!.name);
+    const { bulkOrders: orders } = req.body || {};
+    if (!Array.isArray(orders)) {
+      return res.status(400).json({ error: 'bulkOrders array is required' });
+    }
+    const count = await syncBulkOrders(uid, orders);
+    return res.json({ status: 'ok', count });
+  } catch (error: any) {
+    console.error('Failed to sync bulk orders:', error);
+    return res.status(500).json({ error: error?.message || 'Failed to sync bulk orders' });
+  }
+});
+
+app.put('/api/resq-listings', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const uid = req.user!.uid;
+    await getOrCreateUser(uid, req.user!.email || '', req.user!.name);
+    const { lots } = req.body || {};
+    if (!Array.isArray(lots)) {
+      return res.status(400).json({ error: 'lots array is required' });
+    }
+    const count = await syncResqListings(uid, lots);
+    return res.json({ status: 'ok', count });
+  } catch (error: any) {
+    console.error('Failed to sync ResQ listings:', error);
+    return res.status(500).json({ error: error?.message || 'Failed to sync ResQ listings' });
+  }
+});
+
 // Vite Middleware for dev & static serve for production
 async function startServer() {
   const server = http.createServer(app);
@@ -788,8 +1029,56 @@ async function startServer() {
    * @description Manages a full-duplex streaming audio connection with gemini-3.8-live over 16kHz PCM audio buffers.
    * Enables low-latency natural conversational interaction in Tamil and English for illiterate produce merchants.
    */
-  const wss = new WebSocketServer({ server, path: '/live-ws' });
-  wss.on('connection', async (clientWs) => {
+  const activeLiveSessionsByIp = new Map<string, number>();
+  const wss = new WebSocketServer({
+    server,
+    path: '/live-ws',
+    maxPayload: 2 * 1024 * 1024 // 2 MB max payload
+  });
+
+  wss.on('connection', async (clientWs, req) => {
+    const ip = getClientIp(req);
+    const maxSessions = getMaxLiveSessionsPerIp();
+    const currentCount = activeLiveSessionsByIp.get(ip) || 0;
+
+    if (currentCount >= maxSessions) {
+      clientWs.send(JSON.stringify({ error: `Too many concurrent live sessions (max ${maxSessions} per IP).` }));
+      clientWs.close(1013, 'Too many concurrent sessions');
+      return;
+    }
+
+    activeLiveSessionsByIp.set(ip, currentCount + 1);
+    let sessionReleased = false;
+    const releaseSession = () => {
+      if (sessionReleased) return;
+      sessionReleased = true;
+      const latest = activeLiveSessionsByIp.get(ip) || 1;
+      if (latest <= 1) {
+        activeLiveSessionsByIp.delete(ip);
+      } else {
+        activeLiveSessionsByIp.set(ip, latest - 1);
+      }
+    };
+
+    clientWs.on('close', releaseSession);
+    clientWs.on('error', releaseSession);
+
+    if (isAuthRequiredForAi()) {
+      const wsUrl = new URL(req.url || '/live-ws', 'http://localhost');
+      const token = wsUrl.searchParams.get('token') || '';
+      if (!process.env.FIREBASE_API_KEY) {
+        clientWs.send(JSON.stringify({ error: 'Live auth enabled but FIREBASE_API_KEY is not configured.' }));
+        clientWs.close(1011, 'Server auth misconfigured');
+        return;
+      }
+      const verified = token ? await verifyIdTokenWithIdentityToolkit(token) : null;
+      if (!verified) {
+        clientWs.send(JSON.stringify({ error: 'Unauthorized: Valid Firebase ID token required.' }));
+        clientWs.close(1008, 'Unauthorized');
+        return;
+      }
+    }
+
     try {
       const ai = new GoogleGenAI({
         apiKey: process.env.GEMINI_API_KEY,

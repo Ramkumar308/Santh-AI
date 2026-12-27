@@ -1,5 +1,6 @@
 import { MandiPriceRecord, PriceStatus, CommodityType } from '../types';
 import { CACHED_TN_MANDI_PRICES } from '../data/commodities';
+import { isArrivalDateStale, MANDI_SNAPSHOT_DATE } from '../data/mandiSnapshot';
 
 const CACHE_STORAGE_KEY = 'santhai_agmarknet_prices_v1';
 const CACHE_META_KEY = 'santhai_agmarknet_meta_v1';
@@ -85,12 +86,18 @@ export class AgmarknetService {
     const now = Date.now();
 
     if (!forceRefresh && cached && (now - cached.timestamp < CACHE_TTL_MS)) {
+      const arrivalDate = cached.records[0]?.date || MANDI_SNAPSHOT_DATE;
       this.currentStatus = {
-        isLive: this.hasSucceededInSession, // Stays live if succeeded within this session as per spec
+        isLive: this.hasSucceededInSession,
         lastUpdated: this.formatTimeAgo(cached.timestamp),
         lastUpdatedTimestamp: cached.timestamp,
-        source: this.hasSucceededInSession ? 'Live Agmarknet API' : 'Cached Fallback',
-        apiLatencyMs: this.currentStatus.apiLatencyMs || 54
+        source: this.hasSucceededInSession ? 'Live Agmarknet API (data.gov.in)' : 'Reference Snapshot',
+        apiLatencyMs: this.currentStatus.apiLatencyMs || 54,
+        arrivalDate,
+        isStale: isArrivalDateStale(arrivalDate, 2),
+        dataNote: this.hasSucceededInSession
+          ? `Cached live wholesale records (arrival date ${arrivalDate}).`
+          : `Reference snapshot from ${arrivalDate}, not live Agmarknet data.`
       };
       return { records: cached.records, status: this.currentStatus };
     }
@@ -127,13 +134,23 @@ export class AgmarknetService {
 
       if (records.length > 0) {
         const latency = Math.round(performance.now() - startTime);
-        this.hasSucceededInSession = true;
+        // Only treat data as live when the server (or direct data.gov.in fetch) confirms live records
+        const serverSaysLive = apiKey ? Array.isArray(json?.records) && json.records.length > 0 : json?.isLive === true;
+        const arrivalDate = json?.arrivalDate || records[0]?.date || MANDI_SNAPSHOT_DATE;
+        const stale = isArrivalDateStale(arrivalDate, 2);
+
+        this.hasSucceededInSession = serverSaysLive;
         this.currentStatus = {
-          isLive: true,
-          lastUpdated: 'Just now',
+          isLive: serverSaysLive,
+          lastUpdated: serverSaysLive ? 'Just now' : `Snapshot: ${arrivalDate}`,
           lastUpdatedTimestamp: now,
-          source: apiKey ? 'Live Agmarknet API (data.gov.in)' : 'Live Tamil Nadu Mandi Feed',
-          apiLatencyMs: latency
+          source: serverSaysLive ? 'Live Agmarknet API (data.gov.in)' : 'Reference Snapshot',
+          apiLatencyMs: latency,
+          arrivalDate,
+          isStale: stale,
+          dataNote: json?.dataNote || (serverSaysLive
+            ? `Live wholesale records from Agmarknet (arrival date ${arrivalDate}).`
+            : `Reference snapshot from ${arrivalDate}, not live Agmarknet data.`)
         };
 
         // Cache to localStorage
@@ -154,13 +171,17 @@ export class AgmarknetService {
 
       // Use cached if available, else bundled dataset
       const fallbackRecords = cached?.records && cached.records.length > 0 ? cached.records : CACHED_TN_MANDI_PRICES;
-      const fallbackTs = cached?.timestamp || (now - 3 * 3600 * 1000); // 3 hours ago
+      const fallbackTs = cached?.timestamp || (now - 3 * 3600 * 1000);
+      const arrivalDate = fallbackRecords[0]?.date || MANDI_SNAPSHOT_DATE;
 
       this.currentStatus = {
         isLive: false,
         lastUpdated: this.formatTimeAgo(fallbackTs),
         lastUpdatedTimestamp: fallbackTs,
-        source: 'Cached Fallback',
+        source: 'Reference Snapshot',
+        arrivalDate,
+        isStale: isArrivalDateStale(arrivalDate, 2),
+        dataNote: `Reference snapshot from ${arrivalDate}, not live Agmarknet data.`,
         error: err?.message || 'Network/Timeout'
       };
 
@@ -211,7 +232,7 @@ export class AgmarknetService {
           minPricePerKg: Math.max(10, minKg),
           maxPricePerKg: Math.max(minKg + 2, maxKg),
           modalPricePerKg: Math.max(minKg, modalKg),
-          date: item.arrival_date || new Date().toLocaleDateString('en-GB'),
+          date: item.arrival_date || MANDI_SNAPSHOT_DATE,
           arrivalTons: Number(item.arrivals_tonnes || item.arrivals || 50)
         });
       }

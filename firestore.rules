@@ -6,11 +6,28 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
     function isOwner(userId) {
       return request.auth != null && request.auth.uid == userId;
     }
 
-    // User profile and private stall collections (Stock logs, Khata ledgers)
+    // Lot owner = signed-in user whose uid is stored in ownerUid.
+    // Lots created before ownerUid existed have no ownerUid: any signed-in user may manage them (legacy).
+    function isLotOwner() {
+      return isSignedIn()
+        && (!('ownerUid' in resource.data) || resource.data.ownerUid == request.auth.uid);
+    }
+
+    // Fields a buyer may change when reserving / paying for a lot.
+    function onlyBuyerFieldsChanged() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['status', 'reservedBy', 'reservedKg', 'agreedPricePerKg', 'paidAmount', 'paymentStatus']);
+    }
+
+    // User profile and private stall collections (Stock logs, Khata ledgers) - owner only
     match /users/{userId} {
       allow read, write: if isOwner(userId);
 
@@ -27,34 +44,51 @@ service cloud.firestore {
       }
     }
 
-    // ResQ Lots (Marketplace clearance)
+    // ResQ Lots (Marketplace clearance) - public read, signed-in write
     match /resq_lots/{lotId} {
       allow read: if true;
-      allow create, update: if isValidId(lotId)
+
+      allow create: if isSignedIn()
+        && isValidId(lotId)
         && request.resource.data.commodity is string
         && request.resource.data.vendorName is string
         && request.resource.data.unsoldKg is number
-        && request.resource.data.status in ['available', 'reserved', 'sold', 'expired'];
-      allow delete: if isValidId(lotId);
+        && request.resource.data.status in ['available', 'reserved', 'sold', 'expired']
+        && (!('ownerUid' in request.resource.data) || request.resource.data.ownerUid == request.auth.uid);
+
+      allow update: if isSignedIn()
+        && isValidId(lotId)
+        && request.resource.data.commodity is string
+        && request.resource.data.vendorName is string
+        && request.resource.data.unsoldKg is number
+        && request.resource.data.status in ['available', 'reserved', 'sold', 'expired']
+        && (isLotOwner() || onlyBuyerFieldsChanged());
+
+      allow delete: if isValidId(lotId) && isLotOwner();
 
       // ResQ Real-time Messages subcollection
       match /messages/{messageId} {
         allow read: if true;
-        allow create: if isValidId(lotId) && isValidId(messageId)
+        allow create: if isSignedIn()
+          && isValidId(lotId) && isValidId(messageId)
           && request.resource.data.lotId == lotId
           && request.resource.data.senderRole in ['vendor', 'buyer']
           && request.resource.data.senderName is string
           && request.resource.data.type in ['chat', 'counter_offer', 'accept_offer', 'reserve', 'payment_proof', 'system']
           && request.resource.data.text is string;
-        allow update: if isValidId(lotId) && isValidId(messageId)
-          && request.resource.data.lotId == lotId;
+        // Only the offer/negotiation status may change after creation
+        allow update: if isSignedIn()
+          && isValidId(lotId) && isValidId(messageId)
+          && request.resource.data.lotId == lotId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
         allow delete: if false;
       }
     }
 
-    // Default catch-all
+    // Default: deny everything else (removed the old "any signed-in user" catch-all,
+    // which let any account read/write every vendor's private data).
     match /{document=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if false;
     }
   }
 }

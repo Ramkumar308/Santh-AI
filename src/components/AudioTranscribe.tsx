@@ -1,6 +1,7 @@
 import React, { useState, useRef } from 'react';
 import { Mic, Square, RefreshCw, Volume2, CheckCircle2, AlertCircle, FileText, ArrowRight } from 'lucide-react';
 import { Language } from '../types';
+import { aiFetch } from '../utils/aiFetch';
 
 interface AudioTranscribeProps {
   lang: Language;
@@ -68,7 +69,7 @@ export const AudioTranscribe: React.FC<AudioTranscribeProps> = ({ lang, onTransc
     setError(null);
 
     try {
-      const response = await fetch('/api/gemini/transcribe', {
+      const response = await aiFetch('/api/gemini/transcribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ audioBase64, mimeType })
